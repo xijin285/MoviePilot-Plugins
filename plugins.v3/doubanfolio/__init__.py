@@ -65,7 +65,7 @@ class DoubanFolio(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/xijin285/MoviePilot-Plugins/refs/heads/main/icons/douban.png"
     # 插件版本
-    plugin_version = "3.1.1"
+    plugin_version = "3.1.2"
     # 插件作者
     plugin_author = "xijin285"
     # 作者主页
@@ -1108,12 +1108,13 @@ class DoubanFolio(_PluginBase):
             self.save_data("mp_status", store)
         return {"success": True, "statuses": statuses}
 
-    def _subscribe_once(self, title: str, year: str, mtype: Any, sid: str) -> Tuple[bool, str]:
+    def _subscribe_once(self, title: str, year: str, mtype: Any, sid: str,
+                    season: Optional[int] = None) -> Tuple[bool, str]:
         """调用宿主 SubscribeChain 添加一次订阅，返回 (是否成功, 消息)。"""
         try:
             from app.chain.subscribe import SubscribeChain
             from app.schemas.types import MediaSource
-            sub_id, message = SubscribeChain().add(
+            kwargs = dict(
                 title=title,
                 year=str(year or ""),
                 mtype=mtype,
@@ -1122,10 +1123,109 @@ class DoubanFolio(_PluginBase):
                 exist_ok=True,
                 source="DoubanFolio",
             )
+            if season is not None:
+                # 显式传入季号：宿主会带季做 TMDB 身份转换（季条目年份与整剧
+                # 首播年份不同时，按标题+整剧年份匹配不上，按季才能匹配上）
+                sig = inspect.signature(SubscribeChain.add)
+                if "season" in sig.parameters:
+                    kwargs["season"] = int(season)
+            sub_id, message = SubscribeChain().add(**kwargs)
             return bool(sub_id), message or ""
         except Exception as exc:
             logger.error(f"添加订阅异常: {exc}")
             return False, f"添加订阅异常：{exc}"
+
+    def _subscribe_tmdb_direct(self, match_title: str, season: int) -> Optional[Tuple[bool, str]]:
+        """季条目直连 TMDB：用干净剧名匹配 TMDB 整剧，以 TMDB 身份+季号建订阅。
+
+        豆瓣→TMDB 投影按「豆瓣条目标题+条目年份」匹配，季条目标题自带数字
+        （如 喜人奇妙夜3）且年份是季年份，TMDB 上按这个名称/年份搜不到整剧，
+        投影必败；直连查整剧可绕过该限制。
+        返回 None 表示 TMDB 未匹配到整剧，调用方回退豆瓣身份路径。
+        """
+        try:
+            from app.chain.subscribe import SubscribeChain
+            tmdbinfo = MediaChain().match_tmdbinfo(name=match_title, mtype=MediaType.TV)
+            if not tmdbinfo or not tmdbinfo.get("id"):
+                logger.info(f"{match_title} 未能在 TMDB 匹配到整剧，回退豆瓣身份订阅")
+                return None
+            tmdb_id = str(tmdbinfo.get("id"))
+            tmdb_year = str(tmdbinfo.get("year") or "")
+            sub_id, message = SubscribeChain().add(
+                title=match_title,
+                year=tmdb_year,
+                mtype=MediaType.TV,
+                media_source=MediaSource.TMDB,
+                media_id=tmdb_id,
+                season=int(season),
+                exist_ok=True,
+                source="DoubanFolio",
+            )
+            logger.info(
+                f"{match_title} 第 {season} 季按 TMDB {tmdb_id} 订阅："
+                f"{'成功' if sub_id else message or '失败'}"
+            )
+            return bool(sub_id), message or ""
+        except Exception as exc:
+            logger.error(f"TMDB 直连订阅异常: {exc}")
+            return None
+
+    # 豆瓣标题里常见的中文数字季号
+    _CN_DIGITS = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
+                  "六": 6, "七": 7, "八": 8, "九": 9}
+
+    @classmethod
+    def _cn_season_to_int(cls, raw: str) -> Optional[int]:
+        """「二 / 十 / 二十二」这类中文数字转季号，解析不了返回 None。"""
+        raw = str(raw or "").strip()
+        if not raw:
+            return None
+        if raw.isdigit():
+            return int(raw)
+        digits = cls._CN_DIGITS
+        if raw == "十":
+            return 10
+        if "十" in raw:
+            tens_part, _, ones_part = raw.partition("十")
+            tens = digits.get(tens_part, 1) if tens_part else 1
+            ones = digits.get(ones_part, 0) if ones_part else 0
+            if tens_part and tens_part not in digits:
+                return None
+            if ones_part and ones_part not in digits:
+                return None
+            return tens * 10 + ones
+        return digits.get(raw)
+
+    @classmethod
+    def _split_title_season(cls, title: str) -> Tuple[str, Optional[int]]:
+        """从豆瓣标题中解析季号，返回（去掉季号的剧名, 季号或 None）。
+
+        覆盖「第2季 / 第二季」「S2」「标题末尾数字（如 喜人奇妙夜3）」三种
+        常见豆瓣季条目命名。电影标题不受影响（调用方仅对 TV 使用）。
+        """
+        text = re.sub(r"\s+", " ", str(title or "")).strip()
+        if not text:
+            return str(title or ""), None
+        season = None
+        m = re.search(r"第\s*([0-9０-９]+|[一二三四五六七八九十]+)\s*季", text)
+        if m:
+            raw = m.group(1).translate(str.maketrans("０１２３４５６７８９", "0123456789"))
+            season = cls._cn_season_to_int(raw)
+            text = (text[:m.start()] + text[m.end():]).strip(" -·_/")
+        else:
+            m = re.search(r"[\s.·_-]*[Ss](\d{1,2})$", text)
+            if m:
+                season = int(m.group(1))
+                text = text[:m.start()].strip(" -·_/")
+            else:
+                # 末尾数字：2-50 才视为季号，避免「请回答1988」这类误判
+                m = re.search(r"(\d{1,2})$", text)
+                if m and 2 <= int(m.group(1)) <= 50 and text[:m.start()].strip():
+                    season = int(m.group(1))
+                    text = text[:m.start()].strip(" -·_/")
+        if season and 1 <= season <= 50 and text:
+            return text, season
+        return str(title or "").strip(), None
 
     def _add_subscription(self, item: Dict[str, Any]) -> Tuple[bool, str]:
         """把豆瓣条目加入 MoviePilot 订阅（手动按钮与自动订阅共用）。"""
@@ -1142,7 +1242,18 @@ class DoubanFolio(_PluginBase):
             logger.error(f"订阅接口导入失败: {exc}")
             return False, "宿主不支持订阅接口"
         mtype = MediaType.TV if item.get("subtype") == "tv" else MediaType.MOVIE
-        ok, message = self._subscribe_once(title, item.get("year") or "", mtype, sid)
+        # 豆瓣季条目标题常为「剧名+季」（如 喜人奇妙夜3 / 第二季），去掉季号
+        # 并显式传季给宿主，TMDB 身份转换才能按季匹配成功（季年份≠整剧首播年份）
+        match_title, season = title, None
+        if mtype == MediaType.TV:
+            match_title, season = self._split_title_season(title)
+            if season:
+                logger.info(f"{title} 解析出季号：第 {season} 季，按《{match_title}》订阅")
+                # 季条目优先直连 TMDB 整剧（豆瓣→TMDB 投影对季条目标题/年份必败）
+                direct = self._subscribe_tmdb_direct(match_title, season)
+                if direct is not None:
+                    return direct
+        ok, message = self._subscribe_once(match_title, item.get("year") or "", mtype, sid, season)
         if not ok and "未识别到媒体信息" in str(message):
             # 宿主豆瓣识别走 frodo API：指定类型只查单一详情接口，偶发为空或
             # 触发 IP 限流。换相反类型重试一次（ movie<->tv 都查，覆盖 subtype 误判）。
@@ -1151,7 +1262,10 @@ class DoubanFolio(_PluginBase):
                 f"{title} 订阅识别失败，换用{'电视剧' if swapped == MediaType.TV else '电影'}类型重试"
             )
             time.sleep(2)
-            ok, message = self._subscribe_once(title, item.get("year") or "", swapped, sid)
+            ok, message = self._subscribe_once(
+                match_title, item.get("year") or "", swapped, sid,
+                season if swapped == MediaType.TV else None,
+            )
             if not ok:
                 message = f"{message}（豆瓣接口暂时无法识别该条目，可能被限流，请稍后重试）"
         if not ok and "已存在" in str(message):
